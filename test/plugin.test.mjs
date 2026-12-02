@@ -1,0 +1,48 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const sandbox = vm.createContext({});
+vm.runInContext(readFileSync(new URL('../src/index.js', import.meta.url), 'utf8'), sandbox);
+const plugin = sandbox.meloxPlugin;
+const host = handler => ({ http: { async request({ url }) {
+  const address = new URL(url);
+  assert.equal(address.origin, 'https://music.163.com');
+  return { status: 200, body: JSON.stringify(handler(address)) };
+} } });
+
+test('search applies the capped page size consistently', async () => {
+  const result = await plugin.search('音乐 & 测试', 2, 25, host(url => {
+    assert.equal(url.searchParams.get('s'), '音乐 & 测试');
+    assert.equal(url.searchParams.get('offset'), '20');
+    assert.equal(url.searchParams.get('limit'), '20');
+    return { code: 200, result: { songCount: 42, songs: [{ id: 123, name: 'Song', artists: [{ name: 'Artist' }] }] } };
+  }));
+  assert.equal(result.items[0].id, '123');
+  assert.equal(result.pageSize, 25);
+  assert.equal(result.hasMore, true);
+});
+
+test('lyrics retains millisecond offsets, translations and romanization', async () => {
+  const result = await plugin.lyrics({ id: '123' }, host(() => ({
+    lrc: { lyric: '[offset:100]\n[00:01.20]Line\n[00:02.20]null' },
+    tlyric: { lyric: '[00:01.30]译文' },
+    romalrc: { lyric: '[00:01.30]Roma' },
+  })));
+  assert.equal(result.lines.length, 1);
+  assert.equal(result.lines[0].timeMs, 1300);
+  assert.equal(result.lines[0].translation, '译文');
+  assert.equal(result.lines[0].romanization, 'Roma');
+});
+
+test('preview markers survive and playback rejects unapproved media origins', async () => {
+  const resolve = (url, info) => plugin.resolvePlayback({ id: '123' }, 'standard', host(() => ({
+    data: [{ id: 123, code: 200, url, freeTrialInfo: info }],
+  })));
+  const result = await resolve('http://m7.music.126.net/sample.mp3', { start: 10, end: 40 });
+  assert.equal(result.type, 'preview');
+  assert.equal(result.durationMs, 30000);
+  assert.equal((await resolve('https://example.org/sample.mp3')).type, 'unavailable');
+  assert.equal((await resolve(null)).type, 'unavailable');
+});
