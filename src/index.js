@@ -141,10 +141,11 @@
       ...(known ? { total } : {}), hasMore: entries.length > 0 && (known ? offset + entries.length < total : entries.length === limit) };
   }
 
-  async function playlistDetail(value, page, pageSize, host) {
+  async function playlistDetail(value, page, pageSize, host, authenticated = false) {
     const resource = id(value);
     if (!resource) fail('INVALID_ARGUMENT');
-    const response = await request(host, '/api/v6/playlist/detail', { id: resource, n: 0, s: 0 });
+    const response = await request(host, '/api/v6/playlist/detail', { id: resource, n: 0, s: 0 }, 96 * 1024, authenticated);
+    if (authenticated && [301, 401, 403].includes(response?.code)) fail('LOGIN_REQUIRED');
     const playlist = response?.playlist;
     const summary = playlistSummary(playlist);
     if (response?.code !== 200 || summary?.id !== resource) fail('NOT_FOUND');
@@ -156,7 +157,7 @@
     tracks.total = songIds.length;
     tracks.hasMore = offset + limit < songIds.length;
     if (selected.length) {
-      const songs = await request(host, '/api/song/detail', { ids: `[${[...new Set(selected)].join(',')}]` });
+      const songs = await request(host, '/api/song/detail', { ids: `[${[...new Set(selected)].join(',')}]` }, undefined, authenticated);
       if (songs?.code !== 200) fail('NETWORK_REQUEST_FAILED');
       const mapped = new Map((Array.isArray(songs.songs) ? songs.songs : []).map(track).filter(Boolean).map(item => [item.id, item]));
       tracks.items = selected.map(songId => mapped.get(songId)).filter(Boolean);
@@ -276,7 +277,7 @@
       return keyword ? playlistPage(host, keyword, page, pageSize) : emptyPage(page, pageSize);
     },
     playlistDetail(value, page, pageSize, host) {
-      return playlistDetail(value, page, pageSize, host);
+      return playlistDetail(value, page, pageSize, host, Boolean(host.account));
     },
     async rankings(page, pageSize, host) {
       const data = await request(host, '/api/toplist', {}, 96 * 1024);

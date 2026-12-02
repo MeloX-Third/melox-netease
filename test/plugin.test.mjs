@@ -170,3 +170,19 @@ test('saved albums and followed artists use account authorization and preserve p
   assert.equal((await plugin.followedArtists(2, 50, accountHost)).hasMore, true);
   await assert.rejects(plugin.savedAlbums(1, 20, {}), { code: 'LOGIN_REQUIRED' });
 });
+
+test('playlist details preserve account authorization for private playlist reads', async () => {
+  const routes = [];
+  const accountHost = { account: { id: 'vault' }, http: { async request(request) {
+    assert.equal(request.credential, 'active');
+    const url = new URL(request.url);
+    routes.push(url.pathname);
+    const body = url.pathname === '/api/v6/playlist/detail'
+      ? { code: 200, playlist: { id: 500, name: 'Private', trackIds: [{ id: 123 }] } }
+      : { code: 200, songs: [{ id: 123, name: 'Song' }] };
+    return { status: 200, body: JSON.stringify(body) };
+  } } };
+  const detail = await plugin.playlistDetail('500', 1, 20, accountHost);
+  assert.deepEqual(routes, ['/api/v6/playlist/detail', '/api/song/detail']);
+  assert.equal(detail.tracks.items[0].id, '123');
+});
