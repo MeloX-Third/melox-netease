@@ -113,3 +113,23 @@ test('artist detail pages use stable offsets and preserve linked collection iden
   assert.equal(result.tracks.items[0].album.id, '123');
   assert.equal(result.tracks.hasMore, true);
 });
+
+test('account status checks the imported cookie only through the host credential broker', async () => {
+  const accountHost = (body, status = 200) => ({ account: { id: 'vault-account' }, http: { async request(request) {
+    assert.equal(request.url, 'https://music.163.com/api/nuser/account/get');
+    assert.equal(request.credential, 'active');
+    assert.equal(request.headers.Cookie, undefined);
+    return { status, body: JSON.stringify(body) };
+  } } });
+  assert.equal((await plugin.authenticationStatus({})).type, 'signedOut');
+  const signedIn = await plugin.authenticationStatus(accountHost({ code: 200, account: { id: 42 }, profile: { userId: 42, nickname: 'Test' } }));
+  assert.equal(signedIn.type, 'signedIn');
+  assert.equal(signedIn.account.id, '42');
+  assert.equal(signedIn.account.displayName, 'Test');
+  const expired = await plugin.authenticationStatus(accountHost({ code: 200, account: null, profile: null }));
+  assert.equal(expired.type, 'expired');
+  assert.equal(expired.accountId, 'vault-account');
+  assert.equal((await plugin.authenticationStatus(accountHost({}, 401))).type, 'expired');
+  await assert.rejects(plugin.authenticationStatus(accountHost({}, 429)), { code: 'RATE_LIMITED' });
+  await assert.rejects(plugin.authenticationStatus(accountHost({ code: 200, account: { id: 1 }, profile: { userId: 2, nickname: 'Mismatch' } })), { code: 'NETWORK_REQUEST_FAILED' });
+});

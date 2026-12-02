@@ -17,10 +17,10 @@
     if (match && hosts.has(match[1].toLowerCase())) return `https://${match[1].toLowerCase()}${match[2]}`;
   }
 
-  async function request(host, path, params, maxResponseBytes) {
+  async function request(host, path, params, maxResponseBytes, authenticated = false) {
     const query = Object.entries(params).map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join('&');
     const response = await host.http.request({ url: `${origin}${path}${query ? `?${query}` : ""}`, headers,
-      ...(maxResponseBytes ? { maxResponseBytes } : {}) });
+      ...(maxResponseBytes ? { maxResponseBytes } : {}), ...(authenticated ? { credential: "active" } : {}) });
     if (response.status === 429) fail('RATE_LIMITED');
     if (response.status === 401 || response.status === 403) fail('LOGIN_REQUIRED');
     if (response.status < 200 || response.status >= 300) fail('NETWORK_REQUEST_FAILED');
@@ -201,6 +201,25 @@
   }
 
   globalThis.meloxPlugin = {
+    async authenticationStatus(host) {
+      if (!host.account) return { type: 'signedOut' };
+      const expired = { type: 'expired', accountId: host.account.id };
+      let data;
+      try {
+        data = await request(host, '/api/nuser/account/get', {}, undefined, true);
+      } catch (error) {
+        if (error?.code === 'LOGIN_REQUIRED') return expired;
+        throw error;
+      }
+      if ([301, 401, 403].includes(data?.code)) return expired;
+      if (data?.code !== 200) fail('NETWORK_REQUEST_FAILED');
+      if (data.account === null && data.profile === null) return expired;
+      const accountId = id(data.profile?.userId);
+      const displayName = label(data.profile?.nickname, 512);
+      if (!accountId || !displayName || accountId !== id(data.account?.id)) fail('NETWORK_REQUEST_FAILED');
+      const avatarUrl = permittedUrl(data.profile.avatarUrl, artworkHosts);
+      return { type: 'signedIn', account: { id: accountId, displayName, ...(avatarUrl ? { avatarUrl } : {}) } };
+    },
     async search(query, page, pageSize, host) {
       if (!query.trim()) return { items: [], page, pageSize, total: 0, hasMore: false };
       const limit = Math.min(pageSize, 20);
