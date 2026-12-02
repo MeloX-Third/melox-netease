@@ -133,3 +133,40 @@ test('account status checks the imported cookie only through the host credential
   await assert.rejects(plugin.authenticationStatus(accountHost({}, 429)), { code: 'RATE_LIMITED' });
   await assert.rejects(plugin.authenticationStatus(accountHost({ code: 200, account: { id: 1 }, profile: { userId: 2, nickname: 'Mismatch' } })), { code: 'NETWORK_REQUEST_FAILED' });
 });
+
+test('personal playlists page from the verified account and reject unauthorized results', async () => {
+  const routes = [];
+  const accountHost = { account: { id: 'vault-local-id' }, http: { async request(request) {
+    assert.equal(request.credential, 'active');
+    const url = new URL(request.url);
+    routes.push(url.pathname);
+    if (url.pathname === '/api/nuser/account/get') {
+      return { status: 200, body: JSON.stringify({ code: 200, account: { id: 42 }, profile: { userId: 42, nickname: 'Owner' } }) };
+    }
+    assert.equal(url.searchParams.get('uid'), '42');
+    assert.equal(url.searchParams.get('offset'), '40');
+    assert.equal(url.searchParams.get('limit'), '20');
+    return { status: 200, body: JSON.stringify({ code: 200, more: true, playlist: [{ id: 500, name: 'Collection' }] }) };
+  } } };
+  const result = await plugin.userPlaylists(3, 100, accountHost);
+  assert.deepEqual(routes, ['/api/nuser/account/get', '/api/user/playlist']);
+  assert.equal(result.items[0].id, '500');
+  assert.equal(result.pageSize, 100);
+  assert.equal(result.hasMore, true);
+  await assert.rejects(plugin.userPlaylists(1, 20, {}), { code: 'LOGIN_REQUIRED' });
+  assert.equal(await plugin.accountSummary({}), null);
+});
+
+test('saved albums and followed artists use account authorization and preserve pagination', async () => {
+  const accountHost = { account: { id: 'vault' }, http: { async request(request) {
+    const url = new URL(request.url);
+    assert.equal(request.credential, 'active');
+    assert.equal(url.searchParams.get('offset'), '20');
+    const artist = url.pathname === '/api/artist/sublist';
+    assert.ok(artist || url.pathname === '/api/album/sublist');
+    return { status: 200, body: JSON.stringify({ code: 200, hasMore: artist, data: [{ id: 7, name: 'Collection' }] }) };
+  } } };
+  assert.equal((await plugin.savedAlbums(2, 50, accountHost)).items[0].id, '7');
+  assert.equal((await plugin.followedArtists(2, 50, accountHost)).hasMore, true);
+  await assert.rejects(plugin.savedAlbums(1, 20, {}), { code: 'LOGIN_REQUIRED' });
+});

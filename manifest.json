@@ -13,7 +13,8 @@
     "homeFeed",
     "albums",
     "artists",
-    "authentication"
+    "authentication",
+    "userLibrary"
   ],
   "networkDomains": [
     "music.163.com",

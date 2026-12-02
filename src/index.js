@@ -200,25 +200,61 @@
       ...(known ? { total } : {}), hasMore: rows.length > 0 && (known ? offset + rows.length < total : rows.length === limit) };
   }
 
+  async function authenticationStatus(host) {
+    if (!host.account) return { type: 'signedOut' };
+    const expired = { type: 'expired', accountId: host.account.id };
+    let data;
+    try {
+      data = await request(host, '/api/nuser/account/get', {}, undefined, true);
+    } catch (error) {
+      if (error?.code === 'LOGIN_REQUIRED') return expired;
+      throw error;
+    }
+    if ([301, 401, 403].includes(data?.code)) return expired;
+    if (data?.code !== 200) fail('NETWORK_REQUEST_FAILED');
+    if (data.account === null && data.profile === null) return expired;
+    const accountId = id(data.profile?.userId);
+    const displayName = label(data.profile?.nickname, 512);
+    if (!accountId || !displayName || accountId !== id(data.account?.id)) fail('NETWORK_REQUEST_FAILED');
+    const avatarUrl = permittedUrl(data.profile.avatarUrl, artworkHosts);
+    return { type: 'signedIn', account: { id: accountId, displayName, ...(avatarUrl ? { avatarUrl } : {}) } };
+  }
+
+  async function personalCollection(page, pageSize, host, path, map) {
+    if (!host.account) fail('LOGIN_REQUIRED');
+    const limit = Math.min(pageSize, 20);
+    const data = await request(host, path, { limit, offset: (page - 1) * limit }, 96 * 1024, true);
+    if ([301, 401, 403].includes(data?.code)) fail('LOGIN_REQUIRED');
+    if (data?.code !== 200 || !Array.isArray(data.data) || typeof data.hasMore !== 'boolean') fail('NETWORK_REQUEST_FAILED');
+    const items = data.data.slice(0, limit).map(map);
+    if (items.some(item => !item)) fail('NETWORK_REQUEST_FAILED');
+    return { items, page, pageSize, hasMore: data.hasMore };
+  }
+
   globalThis.meloxPlugin = {
-    async authenticationStatus(host) {
-      if (!host.account) return { type: 'signedOut' };
-      const expired = { type: 'expired', accountId: host.account.id };
-      let data;
-      try {
-        data = await request(host, '/api/nuser/account/get', {}, undefined, true);
-      } catch (error) {
-        if (error?.code === 'LOGIN_REQUIRED') return expired;
-        throw error;
-      }
-      if ([301, 401, 403].includes(data?.code)) return expired;
-      if (data?.code !== 200) fail('NETWORK_REQUEST_FAILED');
-      if (data.account === null && data.profile === null) return expired;
-      const accountId = id(data.profile?.userId);
-      const displayName = label(data.profile?.nickname, 512);
-      if (!accountId || !displayName || accountId !== id(data.account?.id)) fail('NETWORK_REQUEST_FAILED');
-      const avatarUrl = permittedUrl(data.profile.avatarUrl, artworkHosts);
-      return { type: 'signedIn', account: { id: accountId, displayName, ...(avatarUrl ? { avatarUrl } : {}) } };
+    authenticationStatus,
+    async accountSummary(host) {
+      const status = await authenticationStatus(host);
+      if (status.type === 'expired') fail('LOGIN_REQUIRED');
+      return status.account ?? null;
+    },
+    async userPlaylists(page, pageSize, host) {
+      const status = await authenticationStatus(host);
+      if (status.type !== 'signedIn') fail('LOGIN_REQUIRED');
+      const limit = Math.min(pageSize, 20);
+      const offset = (page - 1) * limit;
+      const data = await request(host, '/api/user/playlist', { uid: status.account.id, limit, offset }, 96 * 1024, true);
+      if ([301, 401, 403].includes(data?.code)) fail('LOGIN_REQUIRED');
+      if (data?.code !== 200 || !Array.isArray(data.playlist) || typeof data.more !== 'boolean') fail('NETWORK_REQUEST_FAILED');
+      const items = data.playlist.slice(0, limit).map(playlistSummary);
+      if (items.some(item => !item)) fail('NETWORK_REQUEST_FAILED');
+      return { items, page, pageSize, hasMore: data.more };
+    },
+    savedAlbums(page, pageSize, host) {
+      return personalCollection(page, pageSize, host, '/api/album/sublist', albumSummary);
+    },
+    followedArtists(page, pageSize, host) {
+      return personalCollection(page, pageSize, host, '/api/artist/sublist', artistSummary);
     },
     async search(query, page, pageSize, host) {
       if (!query.trim()) return { items: [], page, pageSize, total: 0, hasMore: false };
