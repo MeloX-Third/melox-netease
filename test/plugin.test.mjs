@@ -58,3 +58,19 @@ test('maps absolute YRC word times and keeps synchronized annotations', async ()
     {text: '你', startTimeMs: 1000, endTimeMs: 1200}, {text: '好', startTimeMs: 1200, endTimeMs: 1500},
   ]);
 });
+
+test('public playlist detail preserves song order and caps upstream pages', async () => {
+  const result = await plugin.playlistDetail('77', 2, 25, host(url => {
+    if (url.pathname === '/api/v6/playlist/detail') {
+      assert.equal(url.searchParams.get('n'), '0');
+      return { code: 200, playlist: { id: 77, name: 'Playlist', trackIds: Array.from({ length: 22 }, (_, i) => ({id: i + 100})) } };
+    }
+    assert.equal(url.pathname, '/api/song/detail');
+    assert.equal(url.searchParams.get('ids'), '[120,121]');
+    return { code: 200, songs: [{id: 121, name: 'Second'}, {id: 120, name: 'First'}] };
+  }));
+  assert.equal(result.summary.id, '77');
+  assert.deepEqual(Array.from(result.tracks.items, item => item.title), ['First', 'Second']);
+  assert.equal(result.tracks.total, 22);
+  assert.equal(result.tracks.hasMore, false);
+});

@@ -107,6 +107,32 @@
       ? result.map(({ syllables, ...line }) => line) : result };
   }
 
+  const emptyPage = (page, pageSize) => ({ items: [], page, pageSize, total: 0, hasMore: false });
+
+  function playlistSummary(row) {
+    const resource = id(row?.id);
+    const title = label(row?.name, 1024);
+    if (!resource || !title) return null;
+    const artworkUrl = permittedUrl(row.coverImgUrl, artworkHosts);
+    return { id: resource, title, ...(artworkUrl ? { artworkUrl } : {}),
+      ...(Number.isSafeInteger(row.trackCount) && row.trackCount >= 0 ? { trackCount: row.trackCount } : {}) };
+  }
+
+  async function playlistPage(host, query, page, pageSize) {
+    const limit = Math.min(pageSize, 20);
+    const offset = (page - 1) * limit;
+    const data = query === null
+      ? await request(host, '/api/playlist/list', { cat: '全部', order: 'hot', limit, offset })
+      : await request(host, '/api/search/get/web', { s: query, type: 1000, limit, offset });
+    if (data?.code !== 200) fail('NETWORK_REQUEST_FAILED');
+    const rows = query === null ? data.playlists : data.result?.playlists;
+    const entries = Array.isArray(rows) ? rows.slice(0, limit) : [];
+    const total = query === null ? data.total : data.result?.playlistCount;
+    const known = Number.isSafeInteger(total) && total >= 0;
+    return { items: entries.map(playlistSummary).filter(Boolean), page, pageSize,
+      ...(known ? { total } : {}), hasMore: entries.length > 0 && (known ? offset + entries.length < total : entries.length === limit) };
+  }
+
   globalThis.meloxPlugin = {
     async search(query, page, pageSize, host) {
       if (!query.trim()) return { items: [], page, pageSize, total: 0, hasMore: false };
@@ -119,6 +145,35 @@
       const totalKnown = Number.isSafeInteger(total) && total >= 0;
       return { items: rows.map(track).filter(Boolean), page, pageSize,
         ...(totalKnown ? { total } : {}), hasMore: rows.length > 0 && (totalKnown ? offset + rows.length < total : rows.length === limit) };
+    },
+    playlists(page, pageSize, host) {
+      return playlistPage(host, null, page, pageSize);
+    },
+    searchPlaylists(query, page, pageSize, host) {
+      const keyword = query.trim();
+      return keyword ? playlistPage(host, keyword, page, pageSize) : emptyPage(page, pageSize);
+    },
+    async playlistDetail(value, page, pageSize, host) {
+      const resource = id(value);
+      if (!resource) fail('INVALID_ARGUMENT');
+      const response = await request(host, '/api/v6/playlist/detail', { id: resource, n: 0, s: 0 });
+      const playlist = response?.playlist;
+      const summary = playlistSummary(playlist);
+      if (response?.code !== 200 || summary?.id !== resource) fail('NOT_FOUND');
+      const songIds = Array.isArray(playlist.trackIds) ? playlist.trackIds : [];
+      const limit = Math.min(pageSize, 20);
+      const offset = (page - 1) * limit;
+      const selected = songIds.slice(offset, offset + limit).map(entry => id(entry?.id)).filter(Boolean);
+      const tracks = emptyPage(page, pageSize);
+      tracks.total = songIds.length;
+      tracks.hasMore = offset + limit < songIds.length;
+      if (selected.length) {
+        const songs = await request(host, '/api/song/detail', { ids: `[${[...new Set(selected)].join(',')}]` });
+        if (songs?.code !== 200) fail('NETWORK_REQUEST_FAILED');
+        const mapped = new Map((Array.isArray(songs.songs) ? songs.songs : []).map(track).filter(Boolean).map(item => [item.id, item]));
+        tracks.items = selected.map(songId => mapped.get(songId)).filter(Boolean);
+      }
+      return { summary, tracks };
     },
     async lyrics(item, host) {
       const resource = id(item.id);
