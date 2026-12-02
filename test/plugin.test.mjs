@@ -74,3 +74,17 @@ test('public playlist detail preserves song order and caps upstream pages', asyn
   assert.equal(result.tracks.total, 22);
   assert.equal(result.tracks.hasMore, false);
 });
+
+test('rankings use the bounded large response and preserve chart order', async () => {
+  const result = await plugin.rankings(2, 1, { http: { async request({ url, maxResponseBytes }) {
+    assert.equal(new URL(url).pathname, '/api/toplist');
+    assert.equal(maxResponseBytes, 98304);
+    return { status: 200, body: JSON.stringify({ code: 200, list: [
+      { id: 1, name: 'First' }, { id: 2, name: 'Second', updateFrequency: 'Daily' },
+    ] }) };
+  } } });
+  assert.equal(result.total, 2);
+  assert.equal(result.items[0].id, '2');
+  assert.equal(result.items[0].subtitle, 'Daily');
+  assert.equal(result.hasMore, false);
+});
