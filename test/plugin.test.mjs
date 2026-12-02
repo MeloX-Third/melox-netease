@@ -88,3 +88,15 @@ test('rankings use the bounded large response and preserve chart order', async (
   assert.equal(result.items[0].subtitle, 'Daily');
   assert.equal(result.hasMore, false);
 });
+
+test('guest home preserves available sections when one endpoint fails', async () => {
+  const result = await plugin.homeFeed(1, 1, 0, { http: { async request({ url }) {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/newsong')) return { status: 503, body: '' };
+    assert.equal(path, '/api/personalized/playlist');
+    return { status: 200, body: JSON.stringify({ code: 200, result: [{ id: 42, name: 'Playlist' }] }) };
+  } } });
+  assert.equal(result.recommendedPlaylists[0].id, '42');
+  assert.equal(result.newSongs.length, 0);
+  assert.equal(result.rankings.length, 0);
+});

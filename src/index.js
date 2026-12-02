@@ -114,7 +114,7 @@
     const resource = id(row?.id);
     const title = label(row?.name, 1024);
     if (!resource || !title) return null;
-    const artworkUrl = permittedUrl(row.coverImgUrl, artworkHosts);
+    const artworkUrl = permittedUrl(row.coverImgUrl ?? row.picUrl, artworkHosts);
     return { id: resource, title, ...(artworkUrl ? { artworkUrl } : {}),
       ...(Number.isSafeInteger(row.trackCount) && row.trackCount >= 0 ? { trackCount: row.trackCount } : {}) };
   }
@@ -196,6 +196,26 @@
     },
     async rankingTracks(value, page, pageSize, host) {
       return (await playlistDetail(value, page, pageSize, host)).tracks;
+    },
+    async homeFeed(playlistLimit, newSongLimit, rankingLimit, host) {
+      const [playlists, songs, charts] = await Promise.allSettled([
+        playlistLimit > 0 ? request(host, '/api/personalized/playlist', { limit: playlistLimit }) : null,
+        newSongLimit > 0 ? request(host, '/api/personalized/newsong', { limit: newSongLimit }, 96 * 1024) : null,
+        rankingLimit > 0 ? globalThis.meloxPlugin.rankings(1, rankingLimit, host) : null,
+      ]);
+      const successful = result => result.status === 'fulfilled' ? result.value : null;
+      const entries = result => {
+        const data = successful(result);
+        return data?.code === 200 && Array.isArray(data.result) ? data.result : [];
+      };
+      const recommendedPlaylists = entries(playlists).map(playlistSummary).filter(Boolean).slice(0, playlistLimit);
+      const newSongs = entries(songs).map(row => track(row?.song)).filter(Boolean).slice(0, newSongLimit);
+      const rankings = successful(charts)?.items ?? [];
+      if (playlistLimit + newSongLimit + rankingLimit > 0 && !recommendedPlaylists.length && !newSongs.length && !rankings.length) {
+        const error = [playlists, songs, charts].find(result => result.status === 'rejected');
+        if (error) throw error.reason;
+      }
+      return { recommendedPlaylists, newSongs, rankings };
     },
     async lyrics(item, host) {
       const resource = id(item.id);
