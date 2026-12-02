@@ -28,18 +28,25 @@
   }
 
   const label = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
+  function artistRef(row) {
+    const name = label(row?.name, 512);
+    const resource = id(row?.id);
+    return name ? { name, ...(resource ? { id: resource } : {}) } : null;
+  }
+
   function track(row) {
     const resource = id(row?.id);
     const title = label(row?.name, 1024);
     if (!resource || !title) return null;
     const artists = (row.ar ?? row.artists ?? []).slice(0, 32)
-      .map(artist => ({ name: label(artist?.name, 512) })).filter(artist => artist.name);
+      .map(artistRef).filter(Boolean);
     const album = row.al ?? row.album;
+    const albumId = id(album?.id);
     const albumName = label(album?.name, 1024);
     const artworkUrl = permittedUrl(album?.picUrl ?? album?.blurPicUrl, artworkHosts);
     const durationMs = row.dt ?? row.duration;
     return { id: resource, title, artists: artists.length ? artists : [{ name: '未知歌手' }],
-      ...(albumName ? { album: { name: albumName } } : {}), ...(artworkUrl ? { artworkUrl } : {}),
+      ...(albumName ? { album: { name: albumName, ...(albumId ? { id: albumId } : {}) } } : {}), ...(artworkUrl ? { artworkUrl } : {}),
       ...(Number.isInteger(durationMs) && durationMs > 0 && durationMs <= 86400000 ? { durationMs } : {}) };
   }
 
@@ -157,6 +164,42 @@
     return { summary, tracks };
   }
 
+  function albumSummary(row) {
+    const resource = id(row?.id);
+    const title = label(row?.name, 1024);
+    if (!resource || !title) return null;
+    const artworkUrl = permittedUrl(row.picUrl, artworkHosts);
+    const artists = (row.artists ?? (row.artist ? [row.artist] : [])).slice(0, 32).map(artistRef).filter(Boolean);
+    const releaseDate = Number.isSafeInteger(row.publishTime) && row.publishTime > 0 && row.publishTime <= 253402300799999
+      ? new Date(row.publishTime).toISOString().slice(0, 10) : undefined;
+    return { id: resource, title, artists, ...(artworkUrl ? { artworkUrl } : {}),
+      ...(releaseDate ? { releaseDate } : {}),
+      ...(Number.isSafeInteger(row.size) && row.size >= 0 ? { trackCount: row.size } : {}) };
+  }
+
+  function artistSummary(row) {
+    const reference = artistRef(row);
+    if (!reference?.id) return null;
+    const artworkUrl = permittedUrl(row.cover ?? row.picUrl ?? row.img1v1Url, artworkHosts);
+    const description = label(row.briefDesc, 1024);
+    return { ...reference, ...(artworkUrl ? { artworkUrl } : {}), ...(description ? { description } : {}),
+      ...(Number.isSafeInteger(row.musicSize) && row.musicSize >= 0 ? { songCount: row.musicSize } : {}),
+      ...(Number.isSafeInteger(row.albumSize) && row.albumSize >= 0 ? { albumCount: row.albumSize } : {}) };
+  }
+
+  async function searchCollections(query, page, pageSize, host, type, key, countKey, summary) {
+    if (!query.trim()) return emptyPage(page, pageSize);
+    const limit = Math.min(pageSize, 12);
+    const offset = (page - 1) * limit;
+    const data = await request(host, '/api/search/get', { s: query.trim(), type, limit, offset });
+    if (data?.code !== 200 || typeof data.result !== 'object' || !data.result) fail('NETWORK_REQUEST_FAILED');
+    const rows = Array.isArray(data.result[key]) ? data.result[key].slice(0, limit) : [];
+    const total = data.result[countKey];
+    const known = Number.isSafeInteger(total) && total >= 0;
+    return { items: rows.map(summary).filter(Boolean), page, pageSize,
+      ...(known ? { total } : {}), hasMore: rows.length > 0 && (known ? offset + rows.length < total : rows.length === limit) };
+  }
+
   globalThis.meloxPlugin = {
     async search(query, page, pageSize, host) {
       if (!query.trim()) return { items: [], page, pageSize, total: 0, hasMore: false };
@@ -216,6 +259,39 @@
         if (error) throw error.reason;
       }
       return { recommendedPlaylists, newSongs, rankings };
+    },
+    searchAlbums(query, page, pageSize, host) {
+      return searchCollections(query, page, pageSize, host, 10, 'albums', 'albumCount', albumSummary);
+    },
+    searchArtists(query, page, pageSize, host) {
+      return searchCollections(query, page, pageSize, host, 100, 'artists', 'artistCount', artistSummary);
+    },
+    async albumDetail(value, page, pageSize, host) {
+      const resource = id(value);
+      if (!resource) fail('INVALID_ARGUMENT');
+      const data = await request(host, `/api/v1/album/${resource}`, {}, 96 * 1024);
+      const summary = albumSummary(data?.album);
+      if (data?.code !== 200 || summary?.id !== resource || !Array.isArray(data.songs)) fail('NOT_FOUND');
+      const offset = (page - 1) * pageSize;
+      return { summary, tracks: { items: data.songs.slice(offset, offset + pageSize).map(track).filter(Boolean),
+        page, pageSize, total: data.songs.length, hasMore: offset + pageSize < data.songs.length } };
+    },
+    async artistDetail(value, page, pageSize, host) {
+      const resource = id(value);
+      if (!resource) fail('INVALID_ARGUMENT');
+      const limit = Math.min(pageSize, 10);
+      const offset = (page - 1) * limit;
+      const profile = await request(host, '/api/artist/head/info/get', { id: resource });
+      const summary = artistSummary(profile?.data?.artist);
+      if (profile?.code !== 200 || summary?.id !== resource) fail('NOT_FOUND');
+      const data = await request(host, '/api/v1/artist/songs', { id: resource, limit, offset, order: 'hot' });
+      if (data?.code !== 200 || !Array.isArray(data.songs)) fail('NETWORK_REQUEST_FAILED');
+      const rows = data.songs.slice(0, limit);
+      const total = data.total;
+      const known = Number.isSafeInteger(total) && total >= 0;
+      return { summary, tracks: { items: rows.map(track).filter(Boolean), page, pageSize,
+        ...(known ? { total } : {}), hasMore: rows.length > 0 && (typeof data.more === 'boolean' ? data.more
+          : known ? offset + rows.length < total : rows.length === limit) } };
     },
     async lyrics(item, host) {
       const resource = id(item.id);

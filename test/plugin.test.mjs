@@ -100,3 +100,16 @@ test('guest home preserves available sections when one endpoint fails', async ()
   assert.equal(result.newSongs.length, 0);
   assert.equal(result.rankings.length, 0);
 });
+
+test('artist detail pages use stable offsets and preserve linked collection identities', async () => {
+  const result = await plugin.artistDetail('42', 2, 30, host(url => {
+    if (url.pathname === '/api/artist/head/info/get') return { code: 200, data: { artist: { id: 42, name: 'Artist' } } };
+    assert.equal(url.pathname, '/api/v1/artist/songs');
+    assert.equal(url.searchParams.get('offset'), '10');
+    return { code: 200, total: 33, more: true, songs: [{ id: 1, name: 'Track', ar: [{ id: 42, name: 'Artist' }], al: { id: 123, name: 'Album' } }] };
+  }));
+  assert.equal(result.summary.id, '42');
+  assert.equal(result.tracks.items[0].artists[0].id, '42');
+  assert.equal(result.tracks.items[0].album.id, '123');
+  assert.equal(result.tracks.hasMore, true);
+});
