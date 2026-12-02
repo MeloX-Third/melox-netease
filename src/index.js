@@ -59,6 +59,54 @@
     return rows.sort((a, b) => a.timeMs - b.timeMs).slice(0, 2000);
   }
 
+  function yrc(raw) {
+    if (typeof raw !== 'string') return [];
+    const lines = [];
+    let wordCount = 0;
+    for (const line of raw.split(/\r?\n/)) {
+      const match = /^\[(\d+),(\d+)\](.*)$/.exec(line);
+      if (!match) continue;
+      const timeMs = Number(match[1]);
+      let durationMs = Number(match[2]);
+      if (timeMs > 86400000 || durationMs > 86400000 - timeMs) continue;
+      const content = match[3];
+      const markers = [...content.matchAll(/\((\d+),(\d+),\d+\)/g)];
+      const text = label(content.replace(/\(\d+,\d+,\d+\)/g, ''), 4096);
+      if (!text || /^(?:null|\/\/)$/i.test(text)) continue;
+      const syllables = [];
+      let previousStart = timeMs;
+      for (const [index, marker] of markers.entries()) {
+        const startTimeMs = Number(marker[1]);
+        const endTimeMs = startTimeMs + Math.max(1, Number(marker[2]));
+        const part = content.slice(marker.index + marker[0].length, markers[index + 1]?.index);
+        if (!part || startTimeMs < previousStart || endTimeMs > 86400000) continue;
+        previousStart = startTimeMs;
+        durationMs = Math.max(durationMs, endTimeMs - timeMs);
+        syllables.push({ text: part.slice(0, 4096), startTimeMs, endTimeMs });
+      }
+      const timed = syllables.length > 0 && syllables.length <= 512 && wordCount + syllables.length <= 8000;
+      if (timed) wordCount += syllables.length;
+      lines.push({ timeMs, durationMs, text, ...(timed ? { syllables } : {}) });
+    }
+    return lines.sort((a, b) => a.timeMs - b.timeMs).slice(0, 2000);
+  }
+
+  function lyricResult(data) {
+    const precise = yrc(data?.yrc?.lyric);
+    const lines = precise.some(line => line.syllables) ? precise : lrc(data?.lrc?.lyric);
+    const annotations = (primary, fallback) => new Map([
+      ...lrc(fallback), ...lrc(primary), ...yrc(primary),
+    ].map(row => [row.timeMs, row.text]));
+    const translation = annotations(data?.ytlrc?.lyric, data?.tlyric?.lyric);
+    const romanization = annotations(data?.yromalrc?.lyric, data?.romalrc?.lyric);
+    const result = lines.map(row => ({ ...row,
+      ...(translation.has(row.timeMs) ? { translation: translation.get(row.timeMs) } : {}),
+      ...(romanization.has(row.timeMs) ? { romanization: romanization.get(row.timeMs) } : {}),
+    }));
+    return { lines: encodeURIComponent(JSON.stringify(result)).replace(/%[A-F0-9]{2}/g, 'x').length > 120 * 1024
+      ? result.map(({ syllables, ...line }) => line) : result };
+  }
+
   globalThis.meloxPlugin = {
     async search(query, page, pageSize, host) {
       if (!query.trim()) return { items: [], page, pageSize, total: 0, hasMore: false };
@@ -75,13 +123,16 @@
     async lyrics(item, host) {
       const resource = id(item.id);
       if (!resource) return { lines: [] };
-      const data = await request(host, '/api/song/lyric', { id: resource, lv: -1, tv: -1, rv: -1 });
-      const translation = new Map(lrc(data?.tlyric?.lyric).map(row => [row.timeMs, row.text]));
-      const romanization = new Map(lrc(data?.romalrc?.lyric).map(row => [row.timeMs, row.text]));
-      return { lines: lrc(data?.lrc?.lyric).map(row => ({ ...row,
-        ...(translation.has(row.timeMs) ? { translation: translation.get(row.timeMs) } : {}),
-        ...(romanization.has(row.timeMs) ? { romanization: romanization.get(row.timeMs) } : {}),
-      })) };
+      try {
+        const rich = await request(host, '/api/song/lyric/v1', { id: resource, lv: -1, tv: -1, rv: -1, yv: -1, ytv: -1, yrv: -1 });
+        if (rich?.code === 200) {
+          const result = lyricResult(rich);
+          if (result.lines.length) return result;
+        }
+      } catch (error) {
+        if (error?.code === 'RATE_LIMITED') throw error;
+      }
+      return lyricResult(await request(host, '/api/song/lyric', { id: resource, lv: -1, tv: -1, rv: -1 }));
     },
     async resolvePlayback(item, quality, host) {
       const resource = id(item.id);

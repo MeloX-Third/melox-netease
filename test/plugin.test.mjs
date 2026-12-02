@@ -46,3 +46,15 @@ test('preview markers survive and playback rejects unapproved media origins', as
   assert.equal((await resolve('https://example.org/sample.mp3')).type, 'unavailable');
   assert.equal((await resolve(null)).type, 'unavailable');
 });
+
+test('maps absolute YRC word times and keeps synchronized annotations', async () => {
+  const result = await plugin.lyrics({ id: '123' }, host(url => {
+    assert.equal(url.pathname, '/api/song/lyric/v1');
+    return {code: 200, yrc: {lyric: '[1000,500](1000,200,0)你(1200,300,0)好'}, ytlrc: {lyric: '[00:01.00]Hello'}};
+  }));
+  const [line] = result.lines;
+  assert.equal(line.translation, 'Hello');
+  assert.deepEqual(JSON.parse(JSON.stringify(line.syllables)), [
+    {text: '你', startTimeMs: 1000, endTimeMs: 1200}, {text: '好', startTimeMs: 1200, endTimeMs: 1500},
+  ]);
+});
