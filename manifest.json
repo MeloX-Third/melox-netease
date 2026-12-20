@@ -44,7 +44,7 @@
   "contributions": [
     {
       "id": "login",
-      "title": "扫码登录插件账号",
+      "title": "登录插件账号",
       "slot": "pluginDetails"
     }
   ]

@@ -5,6 +5,7 @@
   const mediaHosts = new Set(['m7.music.126.net', 'm8.music.126.net', 'm10.music.126.net']);
   const artworkHosts = new Set(['p1.music.126.net', 'p2.music.126.net']);
   const fail = code => { throw { code }; };
+  const endpointMissing = Symbol('endpointMissing');
 
   function id(value) {
     const candidate = typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : '';
@@ -17,12 +18,13 @@
     if (match && hosts.has(match[1].toLowerCase())) return `https://${match[1].toLowerCase()}${match[2]}`;
   }
 
-  async function request(host, path, params, maxResponseBytes, authenticated = false) {
+  async function request(host, path, params, maxResponseBytes, authenticated = false, allowMissing = false) {
     const query = Object.entries(params).map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join('&');
     const response = await host.http.request({ url: `${origin}${path}${query ? `?${query}` : ""}`, headers,
       ...(maxResponseBytes ? { maxResponseBytes } : {}), ...(authenticated ? { credential: "active" } : {}) });
     if (response.status === 429) fail('RATE_LIMITED');
     if (response.status === 401 || response.status === 403) fail('LOGIN_REQUIRED');
+    if (allowMissing && [404,405,501].includes(response.status)) return endpointMissing;
     if (response.status < 200 || response.status >= 300) fail('NETWORK_REQUEST_FAILED');
     try { return JSON.parse(response.body); } catch (_) { fail('NETWORK_REQUEST_FAILED'); }
   }
@@ -238,20 +240,98 @@
     return { items, page, pageSize, hasMore: data.hasMore };
   }
 
-  function playable(row,url) {
-      if (!url) return {type:'unavailable'};
-      const bitrate = row.br;
-      const format = typeof row.type === 'string' ? row.type.toLowerCase() : '';
-      const actual = {standard:'standard',higher:'high',exhigh:'high',lossless:'lossless',hires:'hiResolution',
-        sky:'immersive',jyeffect:'immersive',dolby:'immersive',jymaster:'master'};
-      const actualQuality = Object.prototype.hasOwnProperty.call(actual,row.level) ? actual[row.level] : format==='flac' ? 'lossless' :
-        bitrate>=256000 ? 'high' : bitrate>0 ? 'standard' : undefined;
-      const ttl = Number(row.expi);
-      const expiresAtEpochMs = Number.isInteger(ttl) && ttl > 0 && ttl <= 86400 ? Date.now() + ttl * 1000 : undefined;
-      return { type: 'playable', url, ...(actualQuality ? {actualQuality} : {}),
-        ...(['flac','mp3','aac','m4a'].includes(format) ? {format} : {}),
-        ...(expiresAtEpochMs ? {expiresAtEpochMs} : {}),
-        ...(Number.isInteger(bitrate) && bitrate > 0 && bitrate <= 2147483647 ? {bitrate} : {}) };
+  const qualityRank = ['standard','high','lossless','hiResolution','immersive','master'];
+  const qualityLevels = ['standard','exhigh','lossless','hires','sky','jymaster'];
+  const actualLevels = {standard:'standard',higher:'high',exhigh:'high',lossless:'lossless',hires:'hiResolution',
+    sky:'immersive',jyeffect:'immersive',dolby:'immersive',jymaster:'master'};
+  const formats = ['flac','mp3','aac','m4a','wav','ogg'];
+  const unavailable = () => ({type:'unavailable'});
+  function qualityLimit(item, requested) {
+    const rank = Math.max(0,qualityRank.indexOf(requested));
+    return item?.neteaseMaxQuality === 'high' ? Math.min(rank,1) : rank;
+  }
+  const loginDenied = value => [301,401,403].includes(Number(value));
+  function exactAudioRow(data, resource) {
+    const rows = Array.isArray(data?.data) ? data.data : data?.data && typeof data.data === 'object' ? [data.data] : [];
+    const matches = rows.filter(row => id(row?.id) === resource);
+    if (matches.length > 1) fail('CONFLICT');
+    return matches[0];
+  }
+  function previewMarker(row, item) {
+    const flag = value => value === true || value === 1 || value === '1' || value === 'true';
+    return item.availability === 'previewOnly' || row.freeTrialInfo != null || row.trialInfo != null ||
+      flag(row.isPreview) || flag(row.is_preview) || flag(row.freeTrialPrivilege?.resConsumable) ||
+      flag(row.freeTrialPrivilege?.userConsumable) || Number(row.freeTrialPrivilege?.listenType) > 0 ||
+      (Number(row.time) > 0 && Number(row.time) + 2000 < item.durationMs);
+  }
+  function preview(row,url) {
+    const durationMs = Math.round((Number(row.freeTrialInfo?.end) - Number(row.freeTrialInfo?.start)) * 1000);
+    return {type:'preview',url,...(durationMs > 0 && durationMs <= 86400000 ? {durationMs} : {})};
+  }
+  function playable(row,url,maximum,download = false) {
+    if (!url) return unavailable();
+    const bitrate = Number.isInteger(row.br) && row.br > 0 && row.br <= 2147483647 ? row.br : undefined;
+    const format = typeof row.type === 'string' ? row.type.trim().toLowerCase() : '';
+    if (format && !formats.includes(format)) return unavailable();
+    const losslessContainer = ['flac','wav'].includes(format);
+    const level = typeof row.level === 'string' ? row.level.trim().toLowerCase() : '';
+    let actualQuality = Object.prototype.hasOwnProperty.call(actualLevels,level) ? actualLevels[level] : undefined;
+    // Do not infer Hi-Res from FLAC or label a contradictory lossy resource as lossless/Hi-Res.
+    if (actualQuality && ['lossless','hiResolution','master'].includes(actualQuality) && format && !losslessContainer) actualQuality = undefined;
+    if (!actualQuality) actualQuality = losslessContainer ? 'lossless' : bitrate >= 256000 ? 'high' : bitrate > 0 ? 'standard' : undefined;
+    if (qualityRank.indexOf(actualQuality) > maximum || (download && (!actualQuality || !format))) return unavailable();
+    const ttl = Number(row.expi);
+    const expiresAtEpochMs = Number.isInteger(ttl) && ttl > 0 && ttl <= 86400 ? Date.now() + ttl * 1000 : undefined;
+    return {type:'playable',url,...(actualQuality ? {actualQuality} : {}),...(format ? {format} : {}),
+      ...(expiresAtEpochMs ? {expiresAtEpochMs} : {}),...(bitrate ? {bitrate} : {})};
+  }
+  function playbackRow(row,item,maximum,download = false) {
+    if (loginDenied(row?.code)) return {type:'loginRequired'};
+    if ([408,429,500,502,503,504].includes(Number(row?.code))) fail(Number(row.code) === 429 ? 'RATE_LIMITED' : 'NETWORK_REQUEST_FAILED');
+    if (Number(row?.code) !== 200) return unavailable();
+    const url = permittedUrl(row.url,mediaHosts);
+    if (!url) return unavailable();
+    if (previewMarker(row,item)) return download ? unavailable() : preview(row,url);
+    return playable(row,url,maximum,download);
+  }
+  async function mediaRequest(host,path,params,signedIn,allowMissing = false) {
+    try { return await request(host,path,params,48*1024,signedIn,allowMissing); }
+    catch (error) {
+      if (error?.code === 'LOGIN_REQUIRED') return {code:401};
+      throw error;
+    }
+  }
+  async function bitratePlayback(item,resource,maximum,host,signedIn) {
+    const data = await mediaRequest(host,'/api/song/enhance/player/url',
+      {ids:`[${resource}]`,br:maximum === 0 ? 128000 : 320000},signedIn);
+    if (loginDenied(data?.code)) return {type:'loginRequired'};
+    if (data?.code != null && Number(data.code) !== 200) return unavailable();
+    return playbackRow(exactAudioRow(data,resource),item,maximum);
+  }
+  async function levelPlayback(item,resource,maximum,host) {
+    let trial;
+    const choices = [];
+    for (let rank = maximum; rank >= 0; rank--) {
+      choices.push([qualityLevels[rank],rank]);
+      if (rank === 4) choices.push(['jyeffect',rank]);
+    }
+    for (const [level,rank] of choices) {
+      const data = await mediaRequest(host,'/api/song/enhance/player/url/v1',
+        {ids:`[${resource}]`,level,...(level === 'sky' ? {immerseType:'c51'} : {})},true,true);
+      if (loginDenied(data?.code)) return {type:'loginRequired'};
+      if (data === endpointMissing || [404,405,501].includes(Number(data?.code))) {
+        // Endpoint absence is not an authorization denial. The compatibility request keeps the same account.
+        const fallback = await bitratePlayback(item,resource,Math.min(maximum,1),host,true);
+        return fallback.type === 'unavailable' ? trial ?? fallback : fallback;
+      }
+      if (Number(data?.code) !== 200 || !Array.isArray(data?.data)) fail('NETWORK_REQUEST_FAILED');
+      const row = exactAudioRow(data,resource);
+      if (!row) return unavailable();
+      const result = playbackRow(row,item,Math.min(maximum,rank));
+      if (result.type === 'loginRequired' || result.type === 'playable') return result;
+      if (result.type === 'preview') trial ??= result;
+    }
+    return trial ?? unavailable();
   }
 
   const arrayOf = value => Array.isArray(value) ? value : [];
@@ -378,6 +458,7 @@
       }
       controls.push({type:'button',id:'cancel',label:'取消本次登录'});
     }
+    if(!state) controls.push({type:'nativeSignIn',id:'phone',value:'neteaseSms',label:'网易云音乐短信登录'});
     return page;
   }
   async function qrAction(control,host) {
@@ -470,18 +551,16 @@
     async uiAction(req,host) {if(req.entry!=='login') fail('INVALID_ARGUMENT');return qrAction(req.control,host);},
     trackComments:comments,commentReplies:replies,trackWiki:wiki,recommendations,
     async resolveDownload(item, quality, host) {
-      if (item?.availability === 'previewOnly' || item?.availability === 'unavailable') return { type: 'unavailable' };
+      if (item?.availability === 'previewOnly' || item?.availability === 'unavailable') return unavailable();
       const resource = id(item?.id);
-      if (!resource) return {type:'unavailable'};
-      const levels = {standard:'standard',high:'exhigh',lossless:'lossless',hiResolution:'hires',immersive:'sky',master:'jymaster'};
-      const level = Object.prototype.hasOwnProperty.call(levels,quality) ? levels[quality] : 'standard';
-      const data = await request(host,'/api/song/enhance/download/url/v1',
-        {id:resource,level,...(level==='sky'?{immerseType:'c51'}:{})},undefined,Boolean(host.account));
-      if ([301,401,403].includes(data?.code)) return {type:'loginRequired'};
-      const row = Array.isArray(data?.data) ? data.data.find(v => id(v?.id)===resource) : data?.data;
-      if (!row || id(row.id)!==resource || row.code!==200 || row.freeTrialInfo!=null || row.trialInfo!=null ||
-          row.isPreview || row.time>0 && item.durationMs>row.time+2000) return {type:'unavailable'};
-      return playable(row,permittedUrl(row.url,mediaHosts));
+      if (!resource) return unavailable();
+      const maximum = qualityLimit(item,quality);
+      const level = qualityLevels[maximum];
+      const data = await mediaRequest(host,'/api/song/enhance/download/url/v1',
+        {id:resource,level,...(level === 'sky' ? {immerseType:'c51'} : {})},Boolean(host.account));
+      if (loginDenied(data?.code)) return {type:'loginRequired'};
+      if (Number(data?.code) !== 200) return unavailable();
+      return playbackRow(exactAudioRow(data,resource),item,maximum,true);
     },
     authenticationStatus,
     async accountSummary(host) {
@@ -746,18 +825,12 @@
       return lyricResult(await request(host, '/api/song/lyric', { id: resource, lv: -1, tv: -1, rv: -1 }));
     },
     async resolvePlayback(item, quality, host) {
-      const resource = id(item.id);
-      if (!resource || item.availability === 'unavailable') return { type: 'unavailable' };
-      const data = await request(host, '/api/song/enhance/player/url', { ids: `[${resource}]`, br: quality === 'standard' ? 128000 : 320000 }, undefined, Boolean(host.account));
-      if ([301, 401, 403].includes(data?.code)) return {type: 'loginRequired'};
-      const row = Array.isArray(data?.data) ? data.data.find(entry => id(entry?.id) === resource) : null;
-      const url = row?.code === 200 ? permittedUrl(row.url, mediaHosts) : undefined;
-      if (!url) return { type: 'unavailable' };
-      if (row.freeTrialInfo != null || row.freeTrialPrivilege?.resConsumable === true && row.time > 0 && row.time + 2000 < item.durationMs || item.availability === 'previewOnly') {
-        const duration = Math.round((Number(row.freeTrialInfo?.end) - Number(row.freeTrialInfo?.start)) * 1000);
-        return { type: 'preview', url, ...(duration > 0 && duration <= 86400000 ? { durationMs: duration } : {}) };
-      }
-      return playable(row,url);
+      const resource = id(item?.id);
+      if (!resource || item.availability === 'unavailable') return unavailable();
+      const maximum = qualityLimit(item,quality);
+      return host.account && maximum >= 2 && item.availability !== 'previewOnly'
+        ? levelPlayback(item,resource,maximum,host)
+        : bitratePlayback(item,resource,Math.min(maximum,1),host,Boolean(host.account));
     },
   };
 })();

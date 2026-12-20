@@ -30,3 +30,14 @@ test('cancel discards challenge and late polls',async()=>{
   const s=session();await s.action('begin');await s.action('cancel');await s.action('poll');assert.equal(s.calls.length,1);assert.equal(s.commits.length,0);
 });
 const cookie='MUSIC_U',start={unikey:'fixture'},poll={code:803};
+
+test('verified host SMS entry is a native control, not a JavaScript credential action', async()=>{
+  const s=session();
+  const page=await s.page();
+  const sms=page.controls.find(control=>control.type==='nativeSignIn');
+  assert.equal(sms.value,'neteaseSms');
+  assert.equal(s.calls.length,0);
+  await assert.rejects(s.action('phone'));
+  assert.equal(s.calls.length,0);
+  assert.equal(s.commits.length,0);
+});
