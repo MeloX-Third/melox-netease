@@ -121,8 +121,14 @@
     const resource = id(row?.id);
     const title = label(row?.name, 1024);
     if (!resource || !title) return null;
-    const artworkUrl = permittedUrl(row.coverImgUrl ?? row.picUrl, artworkHosts);
+    const artworkUrl = permittedUrl(row.coverImgUrl ?? row.picUrl ?? row.coverUrl, artworkHosts);
+    const creatorName=label(row.creator?.nickname,512),creatorId=id(row.creator?.userId);
+    const description=label(row.description,4096)||label(row.copywriter,4096);
     return { id: resource, title, ...(artworkUrl ? { artworkUrl } : {}),
+      ...(creatorName?{creatorName}:{}),...(creatorId?{creatorId}:{}),...(description?{description}:{}),
+      ...(Number.isSafeInteger(row.specialType)&&row.specialType>=0?{collectionType:row.specialType}:{}),
+      ...(Number.isSafeInteger(row.playCount)&&row.playCount>=0?{playCount:row.playCount}:{}),
+      ...(typeof row.subscribed==='boolean'?{isSubscribed:row.subscribed}:{}),
       ...(Number.isSafeInteger(row.trackCount) && row.trackCount >= 0 ? { trackCount: row.trackCount } : {}) };
   }
 
@@ -232,19 +238,395 @@
     return { items, page, pageSize, hasMore: data.hasMore };
   }
 
+  function playable(row,url) {
+      if (!url) return {type:'unavailable'};
+      const bitrate = row.br;
+      const format = typeof row.type === 'string' ? row.type.toLowerCase() : '';
+      const actual = {standard:'standard',higher:'high',exhigh:'high',lossless:'lossless',hires:'hiResolution',
+        sky:'immersive',jyeffect:'immersive',dolby:'immersive',jymaster:'master'};
+      const actualQuality = Object.prototype.hasOwnProperty.call(actual,row.level) ? actual[row.level] : format==='flac' ? 'lossless' :
+        bitrate>=256000 ? 'high' : bitrate>0 ? 'standard' : undefined;
+      const ttl = Number(row.expi);
+      const expiresAtEpochMs = Number.isInteger(ttl) && ttl > 0 && ttl <= 86400 ? Date.now() + ttl * 1000 : undefined;
+      return { type: 'playable', url, ...(actualQuality ? {actualQuality} : {}),
+        ...(['flac','mp3','aac','m4a'].includes(format) ? {format} : {}),
+        ...(expiresAtEpochMs ? {expiresAtEpochMs} : {}),
+        ...(Number.isInteger(bitrate) && bitrate > 0 && bitrate <= 2147483647 ? {bitrate} : {}) };
+  }
+
+  const arrayOf = value => Array.isArray(value) ? value : [];
+  const safeCount = value => Number.isSafeInteger(value) && value>=0 ? value : 0;
+  async function social(host,path,params,privateOnly=false,maxResponseBytes) {
+    if (privateOnly && !host.account) fail('LOGIN_REQUIRED');
+    const data=await request(host,path,params,maxResponseBytes,Boolean(host.account));
+    if ([301,401,403].includes(data.code)) fail('LOGIN_REQUIRED');
+    if (data.code!==200) fail('NETWORK_REQUEST_FAILED');
+    return data;
+  }
+  function comment(row) {
+    const value=id(row?.commentId);
+    if (!value) fail('PLUGIN_ERROR');
+    const avatarUrl=permittedUrl(row.user?.avatarUrl,artworkHosts);
+    return {id:value,user:label(row.user?.nickname,512)||'网易云用户',...(avatarUrl?{avatarUrl}:{}),
+      content:label(row.content,4096)||'…',likedCount:safeCount(row.likedCount),timeText:label(row.timeStr,128),
+      replyCount:safeCount(row.replyCount??arrayOf(row.beReplied).length)};
+  }
+  async function comments(song,offset,beforeTime,limit,host) {
+    if (!id(song)||!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(beforeTime)||beforeTime<0) fail('INVALID_ARGUMENT');
+    const data=await social(host,`/api/v1/resource/comments/R_SO_4_${song}`,{rid:song,offset,beforeTime,limit});
+    if (!Array.isArray(data.comments)) fail('PLUGIN_ERROR');
+    const comments=data.comments.map(comment),nextOffset=offset+comments.length;
+    const totalCount=Math.max(safeCount(data.total),nextOffset);
+    const cursor=nextOffset>=5000?safeCount(data.comments[comments.length-1]?.time):0;
+    return {hotComments:offset===0?arrayOf(data.hotComments).map(comment):[],comments,totalCount,nextOffset,beforeTime:cursor,
+      hasMore:comments.length>0 && (typeof data.more==='boolean'?data.more:nextOffset<totalCount) && (nextOffset<5000||cursor>0&&cursor!==beforeTime)};
+  }
+  async function replies(song,parent,time,limit,host) {
+    if (!id(song)||!id(parent)||!Number.isSafeInteger(time)||time< -1) fail('INVALID_ARGUMENT');
+    const {data}=await social(host,'/api/resource/comment/floor/get',{parentCommentId:parent,threadId:`R_SO_4_${song}`,time,limit});
+    if (!Array.isArray(data?.comments)) fail('PLUGIN_ERROR');
+    const replies=data.comments.map(comment);
+    const nextTime=data.comments.reduce((t,row)=>safeCount(row.time)||t,time);
+    return {replies,...(data.ownerComment?{owner:comment(data.ownerComment)}:{}),totalCount:Math.max(replies.length,safeCount(data.totalCount??data.total)),
+      nextTime,hasMore:data.hasMore===true&&replies.length>0&&nextTime>0&&nextTime!==time};
+  }
+  async function wiki(song,host) {
+    if (!id(song)) fail('INVALID_ARGUMENT');
+    const root=await social(host,'/api/song/play/about/block/page',{songId:song});
+    const blocks=root.data?.blocks??root.blocks;
+    if (!Array.isArray(blocks)) fail('PLUGIN_ERROR');
+    const titles={SONG_PLAY_ABOUT_MUSIC_MEMORY:'音乐记忆',SONG_PLAY_ABOUT_SIMILAR_SONG:'相似歌曲',SONG_PLAY_ABOUT_RELATED_PLAYLIST:'相关歌单',SONG_PLAY_ABOUT_SONG_BASIC:'歌曲信息'};
+    const sections=[];
+    for (const block of blocks) {
+      if (!block) continue;
+      const title=label(block.uiElement?.mainTitle?.title,512)||titles[block.code]||'歌曲百科';
+      const lines=new Set();
+      function add(value) { const text=label(value,4096); if(text) lines.add(text); }
+      function collect(ui) {
+        add(ui?.mainTitle?.title);
+        for(const row of arrayOf(ui?.descriptions)) add(row?.description||row?.text);
+        for(const row of arrayOf(ui?.subTitles)) add(row?.title);
+        for(const row of arrayOf(ui?.buttons)) add(row?.text||row?.title);
+      }
+      for(const entry of arrayOf(block.creatives)) {
+        collect(entry?.uiElement);
+        for(const row of arrayOf(entry?.resources)) collect(row?.uiElement);
+      }
+      for(const row of arrayOf(block.resources)) {
+        collect(row?.uiElement);
+        const type=String(row?.resourceType).toUpperCase(), ext=row?.extensionInfo;
+        const first=label(ext?.musicFirstListen?.date,100), count=safeCount(ext?.musicTotalPlay?.playCount);
+        if(type==='FIRST_LISTEN'&&first) add(`第一次听：${first}`);
+        if(type==='TOTAL_PLAY'&&count) add(`累计播放：${count} 次`);
+      }
+      if(lines.size) sections.push({title,lines:[...lines]});
+    }
+    return {sections};
+  }
+  async function recommendations(mode,seed,playlist,limit,host) {
+    if (!Number.isInteger(limit)||limit<1||limit>100) fail('INVALID_ARGUMENT');
+    let rows;
+    if (mode==='daily') {
+      const data=await social(host,'/api/v3/discovery/recommend/songs',{offset:0,total:true,limit},true);
+      rows=data.data?.dailySongs??data.recommend;
+    } else if (mode==='explore'||mode==='familiar') {
+      const data=await social(host,'/api/v1/radio/get',{mode:mode.toUpperCase(),limit:Math.min(limit,50)},true);
+      rows=data.data;
+    } else if(mode==='heart'&&id(seed)&&id(playlist)) {
+      const data=await social(host,'/api/playmode/intelligence/list',{songId:seed,type:'fromPlayOne',playlistId:playlist,startMusicId:seed,count:1},true);
+      const ids=arrayOf(data.data).map(row=>id(row?.id)).filter(Boolean).slice(0,limit);
+      if(!ids.length) fail('NOT_FOUND');
+      const detail=await social(host,'/api/song/detail',{ids:`[${[...new Set(ids)].join(',')}]`},true);
+      const indexed=new Map(arrayOf(detail.songs).map(row=>[id(row.id),row]));
+      rows=ids.map(key=>indexed.get(key));
+    } else fail('INVALID_ARGUMENT');
+    if(!Array.isArray(rows)) fail('PLUGIN_ERROR');
+    return {items:rows.slice(0,limit).map(track).filter(Boolean)};
+  }
+  const qrTitle='网易云音乐扫码登录',qrCookie='MUSIC_U',qrHeaders={Referer:'https://music.163.com/'};
+  const qrUrl=/^https:\/\/music\.163\.com\/login\?codekey=[a-zA-Z0-9_-]+$/;
+  async function qrStart(host) {
+    const data=await qrRequest(host,origin+'/api/login/qrcode/unikey?type=1','type=1');
+    const key=data.unikey??data.data?.unikey;
+    return {key,url:origin+'/login?codekey='+key};
+  }
+  async function qrPoll(host,state) {
+    const body='key='+encodeURIComponent(state.key)+'&type=1';
+    const data=await qrRequest(host,origin+'/api/login/qrcode/client/login?'+body,body);
+    if(data.rateLimited) return 'limited';
+    return ({800:'expired',801:'waiting',802:'scanned',803:'confirmed'})[data.code]||'blocked';
+  }
+  // The challenge dies with the runtime. Only a user click can start or commit a login.
+  async function qrState(host) {
+    if (!host.auth?.pendingLogin) return null;
+    const state=JSON.parse(await host.auth.pendingLogin() || 'null');
+    return state && state.until>Date.now() && state.until<=Date.now()+300000 ? state : null;
+  }
+  async function qrPage(host) {
+    const state=await qrState(host);
+    const controls=[];
+    const page={template:'connection',title:qrTitle,controls};
+    if(!host.auth?.pendingLogin) {
+      controls.push({type:'status',id:'upgrade',label:'扫码登录',value:'请更新宿主后再使用扫码登录'});
+    } else if(!state) {
+      controls.push({type:'button',id:'begin',label:host.account?'扫码添加另一个账号':'生成登录二维码'});
+    } else {
+      if(state.confirmed) controls.push({type:'button',id:'confirm',label:'保存并切换至已确认的插件账号'});
+      else {
+        controls.push({type:'qr',id:'scan',label:state.scanned?'请在手机上确认':'请使用官方客户端扫码',value:state.url});
+        page.pollIntervalMs=3000;page.pollControl='poll';
+      }
+      controls.push({type:'button',id:'cancel',label:'取消本次登录'});
+    }
+    return page;
+  }
+  async function qrAction(control,host) {
+    const auth=host.auth;
+    if(!auth?.pendingLogin || !auth.loginReady) fail('UNSUPPORTED_OPERATION');
+    if(control==='cancel') {await auth.clearJar();return {refresh:true};}
+    if(control==='begin') {
+      await auth.clearJar();
+      const data=await qrStart(host);
+      if(typeof data.key!=='string'||!data.key||data.key.length>1024||typeof data.url!=='string'||data.url.length>512||!qrUrl.test(data.url)) fail('PLUGIN_ERROR');
+      await auth.setPendingLogin(JSON.stringify({...data,until:Date.now()+180000}));
+      return {refresh:true};
+    }
+    const state=await qrState(host);
+    if(!state) {await auth.clearJar();return {message:'二维码已过期',refresh:true};}
+    if(control==='confirm' && state.confirmed && await auth.loginReady()) {
+      await auth.commitSession({displayName:qrTitle,jarFields:{token:qrCookie}});
+      return {message:'已添加插件账号',refresh:true};
+    }
+    if(control!=='poll'||state.confirmed) fail('INVALID_ARGUMENT');
+    let result;
+    try {result=await qrPoll(host,state);} catch (_) {result='error';}
+    if(result==='waiting') return {refresh:false};
+    if(result==='scanned'||result==='confirmed' && await auth.loginReady()) {
+      if(result==='scanned'&&state.scanned) return {refresh:false};
+      await auth.setPendingLogin(JSON.stringify({...state,scanned:true,confirmed:result==='confirmed'}));
+      return {refresh:true};
+    }
+    await auth.clearJar();
+    return {message:({expired:'二维码已过期',blocked:'请在官方客户端完成验证',limited:'请求受限，请稍后再试'})[result]||'登录未确认，请重新扫码',refresh:true};
+  }
+  async function qrRequest(host,url,body) {
+    const result=await host.http.request({url,jar:'login',headers:{Accept:'application/json',...qrHeaders,
+      ...(body?{'Content-Type':'application/x-www-form-urlencoded'}:{})},...(body?{method:'POST',body}:{})});
+    if(result.status===429) return {rateLimited:true};
+    if(result.status!==200) fail('NETWORK_REQUEST_FAILED');
+    return JSON.parse(result.body);
+  }
+  function supplementalInput(input,max) {
+    if(!input||!Number.isSafeInteger(input.offset)||input.offset<0||input.offset>2147483647||
+      !Number.isInteger(input.limit)||input.limit<1||input.limit>max) fail('INVALID_ARGUMENT');
+    return input;
+  }
+  function count(raw,max=Number.MAX_SAFE_INTEGER) {
+    const value=Number(raw);return Number.isSafeInteger(value)&&value>=0&&value<=max?value:0;
+  }
+  const requiredRows=rows=>{if(!Array.isArray(rows)) fail('PLUGIN_ERROR');return rows;};
+  function supplementalPage(data,items,input,paginated=true) {
+    const {offset,limit}=input;
+    if(items.length>limit || new Set(items.map(row=>row.id)).size!==items.length) fail('PLUGIN_ERROR');
+    const total=Math.max(items.length, data.count==null?offset+items.length:count(data.count,2147483647));
+    const flag=data.hasMore??data.more;
+    const hasMore=paginated&&(flag===true||flag===1||(flag==null&&offset+limit<total));
+    if (hasMore&&items.length!==limit) fail('PLUGIN_ERROR');
+    return {items,offset,limit,total,hasMore};
+  }
+  function cover(url) {const art=permittedUrl(url,artworkHosts);return art?{artworkUrl:art}:{};}
+  function words(key,value,len=4096){const text=label(value,len);return text?{[key]:text}:{};}
+  function presenter(row) {
+    const key=id(row?.userId);return key?{id:key,title:label(row.nickname,1024)||'网易云主播',...cover(row.avatarUrl)}:undefined;
+  }
+  function podcast(row, subscribed) {
+    const key=id(row?.id);if(!key) fail('PLUGIN_ERROR');
+    const host=presenter(row.dj), categoryId=id(row.categoryId);
+    return {id:key,title:label(row.name,1024)||'未知播客',...cover(row.picUrl),...words('description',row.desc),
+      ...words('recommendation',row.rcmdText??row.rcmdtext),...words('category',row.category,1024),
+      ...(categoryId?{categoryId}:{}),...(host?{host}:{}),episodeCount:count(row.programCount,2147483647),
+      subscribers:count(row.subCount),playCount:count(row.playCount),subscribed:subscribed||row.subed===true};
+  }
+  function episode(row,parent) {
+    const key=id(row?.id), linked=id(row?.radio?.id), podcastId=linked??parent;
+    if(!key||!podcastId||(parent&&parent!==podcastId)) fail('PLUGIN_ERROR');
+    const podcastTitle=label(row.radio?.name,1024)||'未知播客',title=label(row.name,1024)||'未知节目';
+    const host=presenter(row.dj), image=cover(row.coverUrl??row.radio?.picUrl), main=track(row.mainSong);
+    const durationMs=count(row.duration,86400000)||main?.durationMs||0;
+    const playback=main?{...main,title,artists:[{name:host?.title??podcastTitle}],album:{name:podcastTitle},...image,
+      ...(durationMs?{durationMs}:{})}:undefined;
+    return {id:key,title,podcastId,podcastTitle,...image,...words('description',row.description),...(host?{host}:{}),
+      ...(playback?{track:playback}:{}),durationMs,createdAt:count(row.createTime),listenerCount:count(row.listenerCount),
+      likedCount:count(row.likedCount),commentCount:count(row.commentCount)};
+  }
+
   globalThis.meloxPlugin = {
+    async recognitionOrder(rows) {
+      if(!Array.isArray(rows)||!rows.length||rows.length>32) fail('INVALID_ARGUMENT');
+      const sane=row=>row.durationMs<=0||row.startTimeMs<row.durationMs;
+      return {keys:rows.slice().sort((a,b)=>Number(sane(b))-Number(sane(a)) || a.resultOrder-b.resultOrder).map(row=>row.key)};
+    },
+    async uiPage(req,host) {if(req.entry!=='login') fail('INVALID_ARGUMENT');return qrPage(host);},
+    async uiAction(req,host) {if(req.entry!=='login') fail('INVALID_ARGUMENT');return qrAction(req.control,host);},
+    trackComments:comments,commentReplies:replies,trackWiki:wiki,recommendations,
+    async resolveDownload(item, quality, host) {
+      if (item?.availability === 'previewOnly' || item?.availability === 'unavailable') return { type: 'unavailable' };
+      const resource = id(item?.id);
+      if (!resource) return {type:'unavailable'};
+      const levels = {standard:'standard',high:'exhigh',lossless:'lossless',hiResolution:'hires',immersive:'sky',master:'jymaster'};
+      const level = Object.prototype.hasOwnProperty.call(levels,quality) ? levels[quality] : 'standard';
+      const data = await request(host,'/api/song/enhance/download/url/v1',
+        {id:resource,level,...(level==='sky'?{immerseType:'c51'}:{})},undefined,Boolean(host.account));
+      if ([301,401,403].includes(data?.code)) return {type:'loginRequired'};
+      const row = Array.isArray(data?.data) ? data.data.find(v => id(v?.id)===resource) : data?.data;
+      if (!row || id(row.id)!==resource || row.code!==200 || row.freeTrialInfo!=null || row.trialInfo!=null ||
+          row.isPreview || row.time>0 && item.durationMs>row.time+2000) return {type:'unavailable'};
+      return playable(row,permittedUrl(row.url,mediaHosts));
+    },
     authenticationStatus,
     async accountSummary(host) {
       const status = await authenticationStatus(host);
       if (status.type === 'expired') fail('LOGIN_REQUIRED');
       return status.account ?? null;
     },
+    async cloudTracks(input,host) {
+      const {offset,limit}=supplementalInput(input,200);
+      if (!host.account) fail('LOGIN_REQUIRED');
+      const data=await social(host,'/api/v1/cloud/get',{offset,limit},true,96*1024);
+      const items=requiredRows(data.data).map(row=>{
+        const song=track(row.simpleSong),key=id(row.songId)??song?.id;
+        if(!key||!song) fail('PLUGIN_ERROR');
+        return {id:key,track:song,fileSize:count(row.fileSize),bitrate:count(row.bitrate,2147483647),addedAt:count(row.addTime)};
+      });
+      return {...supplementalPage(data,items,input),usedBytes:count(data.size),maxBytes:count(data.maxSize)};
+    },
+    async podcastCategories(input,host) {
+      const {limit}=supplementalInput(input,100);
+      const data=await social(host,'/api/djradio/category/get',{},Boolean(host.account));
+      const rows=requiredRows(data.categories);
+      if(rows.length>limit) fail('PLUGIN_ERROR');
+      return supplementalPage(data,rows.map(row=>{
+        const key=id(row.id);if(!key) fail('PLUGIN_ERROR');
+        return {id:key,title:label(row.name,1024)||'播客',...cover(row.pic96x96Url??row.pic56x56Url)};
+      }),input,false);
+    },
+    async podcasts(input,host) {
+      const {offset,limit,mode}=supplementalInput(input,100);
+      const validId=id(input.id);
+      const signedIn=Boolean(host.account);
+      let data, rows;
+      switch(mode) {
+        case 'featured': data=await social(host,'/api/djradio/recommend/v1',{},signedIn);rows=requiredRows(data.djRadios);break;
+        case 'personalized': data=await social(host,'/api/djradio/personalize/rcmd',{limit},signedIn);rows=requiredRows(data.data);break;
+        case 'category': if (!validId) fail('INVALID_ARGUMENT');
+          data=await social(host,'/api/djradio/hot',{cateId:validId,offset,limit},signedIn);rows=requiredRows(data.djRadios);break;
+        case 'detail': if (!validId) fail('INVALID_ARGUMENT');
+          data=await social(host,'/api/djradio/v2/get',{id:validId},signedIn);rows=[data.data??data.djRadio];break;
+        case 'subscriptions': if(!signedIn) fail('LOGIN_REQUIRED');
+          data=await social(host,'/api/djradio/get/subed',{offset,limit,total:true},true);rows=requiredRows(data.djRadios);break;
+        default: fail('INVALID_ARGUMENT');
+      }
+      const items=rows.slice(0,limit).map(row=>podcast(row,mode==='subscriptions'));
+      if (mode==='detail' && items[0]?.id!==validId) fail('PLUGIN_ERROR');
+      return supplementalPage(data,items,input,mode==='category'||mode==='subscriptions');
+    },
+    async podcastEpisodes(input,host) {
+      const {offset,limit,mode}=supplementalInput(input,100);
+      const target=id(input.id);
+      if (!target || !['episode','episodes'].includes(mode)) fail('INVALID_ARGUMENT');
+      const single=mode==='episode';
+      const data=await social(host,single?'/api/dj/program/detail':'/api/dj/program/byradio',
+        single?{id:target}:{radioId:target,offset,limit,asc:input.ascending===true},Boolean(host.account),96*1024);
+      const rows=single?[data.program??data.data]:requiredRows(data.programs);
+      const items=rows.map(row=>episode(row,single?null:target));
+      if (single&&items[0]?.id!==target) fail('PLUGIN_ERROR');
+      return supplementalPage(data,items,input,!single);
+    },
+    async privateMessageRead(input) {
+      const {action, limit, peer} = input;
+      const max = {contacts:1000, conversations:100, history:200};
+      if (!Object.prototype.hasOwnProperty.call(max,action) || !Number.isInteger(limit) || limit < 1 || limit > max[action]) fail('INVALID_ARGUMENT');
+      let payload;
+      if (action === 'history') {
+        if (typeof peer !== 'string' || !/^[1-9][0-9]{0,18}$/.test(peer)) fail('INVALID_ARGUMENT');
+        payload = {userId:peer,limit,time:-1,total:'true'};
+      } else {
+        if (peer !== undefined) fail('INVALID_ARGUMENT');
+        payload = action === 'contacts' ? {offset:0,limit,order:true} : {offset:0,limit,total:'true'};
+      }
+      return {operation:action,payload:JSON.stringify(payload)};
+    },
+    async libraryMutation(input) {
+      const ref = v => {
+        if (typeof v !== 'string' || !/^[1-9][0-9]{0,18}$/.test(v)) fail('INVALID_ARGUMENT');
+        return v;
+      };
+      const flag = () => { if (typeof input.value !== 'boolean') fail('INVALID_ARGUMENT'); return input.value; };
+      const plan = (operation, fields) => ({operation, payload:JSON.stringify(fields)});
+      switch(input.action) {
+        case 'radioTrash': return plan(input.action,{alg:'RT',songId:ref(input.song),time:25});
+        case 'recommendationDislike': return plan(input.action,{resId:ref(input.song),resType:4,sceneType:1});
+        case 'directShare': case 'timelineShare': {
+          const direct=input.action==='directShare';
+          if(!(direct?['song','playlist','album']:['song','playlist']).includes(input.kind)) fail('INVALID_ARGUMENT');
+          return plan(input.action,{id:ref(input.resource),type:input.kind,...(direct?{userIds:`[${ref(input.user)}]`}:{})});
+        }
+        case 'message': return plan('privateText',{type:'text',userIds:`[${ref(input.user)}]`});
+        case 'roomCreate': return plan(input.action,{refer:'songplay_more'});
+        case 'roomQueue': case 'roomCommand': case 'roomEnd': case 'roomJoin': {
+          if(typeof input.room!=='string'||!input.room.trim()||input.room.length>256||/[\x00-\x1f]/.test(input.room)) fail('INVALID_ARGUMENT');
+          return plan(input.action,input.action==='roomJoin'?{refer:'inbox_invite',roomId:input.room,inviterId:ref(input.user)}:{roomId:input.room});
+        }
+        case 'cloudPublish': return plan(input.action,{songid:ref(input.song)});
+        case 'cloudDelete': return plan(input.action,{songIds:`[${ref(input.song)}]`});
+        case 'podcastSubscribe': case 'podcastUnsubscribe': return plan(input.action,{id:ref(input.playlist)});
+        case 'favorite': return plan('songLike', {trackId:ref(input.song), like:flag()});
+        case 'member': return plan('playlistTracks', {op:flag()?'add':'del', pid:ref(input.playlist),
+          trackIds:`[${ref(input.song)}]`, imme:'true'});
+        case 'create': {
+          if (typeof input.name !== 'string' || !input.name.trim()) fail('INVALID_ARGUMENT');
+          return plan('playlistCreate', {name:input.name, privacy:flag()?10:0});
+        }
+        case 'subscribe': return flag()?plan('playlistSubscribe',{id:ref(input.playlist),t:1}):
+          plan('playlistUnsubscribe',{id:ref(input.playlist)});
+        case 'delete': return plan('playlistDelete',{pid:ref(input.playlist)});
+        default: fail('INVALID_ARGUMENT');
+      }
+    },
+    async favoriteTrackIds(host) {
+      const status=await authenticationStatus(host);
+      if(status.type!=='signedIn') fail('LOGIN_REQUIRED');
+      const ids=new Set(), cursors=new Set();
+      let checkPoint;
+      for(let page=0;page<15;page++) {
+        const data=await social(host,'/api/song/like/get',{uid:status.account.id,...(checkPoint?{checkPoint}:{})},true);
+        if(!Array.isArray(data.ids)) fail('NETWORK_REQUEST_FAILED');
+        for(const value of data.ids) {
+          const key=id(value);if(!key)fail('PLUGIN_ERROR');ids.add(key);
+        }
+        if(ids.size>10000) fail('PLUGIN_ERROR');
+        if(data.hasMore===undefined||data.hasMore===false||data.hasMore===0||data.hasMore==='0') return {ids:[...ids]};
+        if(![true,1,'1'].includes(data.hasMore)) fail('PLUGIN_ERROR');
+        checkPoint=String(data.checkPoint??'').trim();
+        if(!checkPoint||checkPoint.length>512||cursors.has(checkPoint)) fail('PLUGIN_ERROR');
+        cursors.add(checkPoint);
+      }
+      fail('PLUGIN_ERROR');
+    },
+    async recentTracks(limit,host) {
+      if(!Number.isInteger(limit)||limit<1||limit>100) fail('INVALID_ARGUMENT');
+      const root=await social(host,'/api/play-record/song/list',{limit},true);
+      if(!Array.isArray(root.data?.list)) fail('PLUGIN_ERROR');
+      const items=root.data.list.slice(0,limit).map(entry=>track(entry?.data));
+      if(items.some(item=>!item)) fail('PLUGIN_ERROR');
+      return {items};
+    },
     async userPlaylists(page, pageSize, host) {
       const status = await authenticationStatus(host);
       if (status.type !== 'signedIn') fail('LOGIN_REQUIRED');
       const limit = Math.min(pageSize, 20);
       const offset = (page - 1) * limit;
-      const data = await request(host, '/api/user/playlist', { uid: status.account.id, limit, offset }, 96 * 1024, true);
+      const data = await request(host, '/api/user/playlist', { uid: status.account.id, limit, offset, includeVideo: true }, 96 * 1024, true);
       if ([301, 401, 403].includes(data?.code)) fail('LOGIN_REQUIRED');
       if (data?.code !== 200 || !Array.isArray(data.playlist) || typeof data.more !== 'boolean') fail('NETWORK_REQUEST_FAILED');
       const items = data.playlist.slice(0, limit).map(playlistSummary);
@@ -366,17 +748,16 @@
     async resolvePlayback(item, quality, host) {
       const resource = id(item.id);
       if (!resource || item.availability === 'unavailable') return { type: 'unavailable' };
-      const data = await request(host, '/api/song/enhance/player/url', { ids: `[${resource}]`, br: quality === 'standard' ? 128000 : 320000 });
+      const data = await request(host, '/api/song/enhance/player/url', { ids: `[${resource}]`, br: quality === 'standard' ? 128000 : 320000 }, undefined, Boolean(host.account));
+      if ([301, 401, 403].includes(data?.code)) return {type: 'loginRequired'};
       const row = Array.isArray(data?.data) ? data.data.find(entry => id(entry?.id) === resource) : null;
       const url = row?.code === 200 ? permittedUrl(row.url, mediaHosts) : undefined;
       if (!url) return { type: 'unavailable' };
-      if (row.freeTrialInfo != null || item.availability === 'previewOnly') {
+      if (row.freeTrialInfo != null || row.freeTrialPrivilege?.resConsumable === true && row.time > 0 && row.time + 2000 < item.durationMs || item.availability === 'previewOnly') {
         const duration = Math.round((Number(row.freeTrialInfo?.end) - Number(row.freeTrialInfo?.start)) * 1000);
         return { type: 'preview', url, ...(duration > 0 && duration <= 86400000 ? { durationMs: duration } : {}) };
       }
-      const bitrate = row.br;
-      return { type: 'playable', url,
-        ...(Number.isInteger(bitrate) && bitrate > 0 && bitrate <= 2147483647 ? { bitrate, actualQuality: bitrate >= 256000 ? 'high' : 'standard' } : {}) };
+      return playable(row,url);
     },
   };
 })();

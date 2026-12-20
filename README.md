@@ -4,6 +4,6 @@
 
 官方榜单和专辑详情需要支持 `maxResponseBytes` 的 MeloX 宿主。
 
-使用 Node.js 执行 `node build.mjs` 生成 `dist/melox-netease-0.1.6.0.melox-plugin`。在 MeloX 的音乐源插件页导入。
+使用 Node.js 执行 `node build.mjs` 生成 `dist/melox-netease-0.2.0.0.melox-plugin`。在 MeloX 的音乐源插件页导入。
 
 插件源码使用 GPL-3.0-only。打包脚本的许可见 `BUILD-SCRIPT-LICENSE`。
