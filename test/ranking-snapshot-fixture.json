@@ -1,0 +1,51 @@
+{
+  "code": 200,
+  "total": 4,
+  "hasMore": false,
+  "list": [
+    {
+      "id": 1108,
+      "name": "第一榜",
+      "description": "原榜描述",
+      "updateFrequency": "每周更新",
+      "trackCount": 77,
+      "playCount": 199,
+      "coverImgUrl": "http://p1.music.126.net/fixture.png",
+      "specialType": 0,
+      "subscribed": false,
+      "creator": {
+        "nickname": "榜单编者",
+        "userId": 120
+      }
+    },
+    {
+      "id": "1109",
+      "name": "　",
+      "copywriter": "匿名榜简介",
+      "trackCount": 23,
+      "creator": {
+        "userId": "121"
+      }
+    },
+    {
+      "id": "9007199254740993",
+      "name": "精确 ID 榜",
+      "trackCount": "5",
+      "playCount": 9,
+      "updateFrequency": "每天更新",
+      "coverUrl": "https://p2.music.126.net/fixture2.png",
+      "creator": {
+        "nickname": "  编者  ",
+        "userId": "9223372036854775807"
+      }
+    },
+    {
+      "id": 1108,
+      "name": "保留重复的排名",
+      "trackCount": 1,
+      "creator": {
+        "userId": 120
+      }
+    }
+  ]
+}

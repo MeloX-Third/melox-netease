@@ -541,6 +541,72 @@
       likedCount:count(row.likedCount),commentCount:count(row.commentCount)};
   }
 
+  // Optional native-equivalent projection of the same one-shot public toplist response.
+  // The standard rankings page below remains independent of this opt-in metadata.
+  function rankingSnapshotV1(data, page, size, reply) {
+    const owns = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+    if (page !== 1 || size !== 100 || data.list.length > size ||
+        (owns(data, 'total') && data.total !== data.list.length) ||
+        ['more', 'hasMore'].some(key => owns(data, key) && data[key] !== false)) return null;
+
+    const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    const blank = value => /^[\u0009-\u000d\u001c-\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/u.test(value);
+    const bounded = (value, max) => typeof value === 'string' && [...value].length <= max;
+    const text = value => value == null ? '' : value;
+    const id = raw => {
+      if (typeof raw !== 'string' && (!Number.isSafeInteger(raw) || raw <= 0)) return null;
+      const value = String(raw);
+      return /^[1-9][0-9]{0,18}$/.test(value) && (value.length < 19 || value <= '9223372036854775807')
+        ? value : null;
+    };
+    const integer = (raw, maximum, missing) => {
+      if (raw == null) return missing;
+      const value = typeof raw === 'string' && /^-?(?:0|[1-9][0-9]*)$/.test(raw) ? Number(raw) : raw;
+      return Number.isSafeInteger(value) && value >= -maximum - 1 && value <= maximum ? value : null;
+    };
+    const items = [];
+    for (const row of data.list) {
+      if (!object(row) || !object(row.creator)) return null;
+      const key = id(row.id), creatorId = id(row.creator.userId);
+      if (!key || !creatorId) return null;
+      const name = text(row.name), creatorName = text(row.creator.nickname);
+      const descriptions = [text(row.description), text(row.copywriter)];
+      const covers = [text(row.coverImgUrl), text(row.picUrl), text(row.coverUrl)];
+      if (![name, creatorName, ...descriptions, ...covers].every(value => bounded(value, 4096)) ||
+          (creatorName !== '' && blank(creatorName))) return null;
+
+      const title = blank(name) ? '未命名歌单' : name;
+      const desc = descriptions.find(value => !blank(value));
+      const cover = covers.find(value => !blank(value));
+      const artworkUrl = cover?.replace(/^http:\/\//i, 'https://');
+      if (artworkUrl && (permittedUrl(artworkUrl, artworkHosts) !== artworkUrl ||
+          /(?:[^\x21-\x7e]|[<>"{}|\x5e\x60\x5b\x5d]|%(?![0-9a-fA-F]{2}))/u.test(artworkUrl))) return null;
+      const trackCount = integer(row.trackCount, 2147483647, 0);
+      const playCount = integer(row.playCount, Number.MAX_SAFE_INTEGER, 0);
+      const collectionType = integer(row.specialType, 2147483647, -1);
+      if (trackCount === null || playCount === null || collectionType === null ||
+          (owns(row, 'subscribed') && typeof row.subscribed !== 'boolean')) return null;
+
+      const common = {id:key, title, ...(artworkUrl ? {artworkUrl} : {})};
+      const subtitle = label(row.updateFrequency, 1024);
+      items.push({
+        ranking: {...common, ...(subtitle ? {subtitle} : {})},
+        playlist: {...common, creatorId, ...(creatorName ? {creatorName} : {}),
+          trackCount: Math.max(0, trackCount), playCount: Math.max(0, playCount),
+          ...(desc ? {description:desc} : {}), ...(collectionType >= 0 ? {collectionType} : {}),
+          ...(owns(row, 'subscribed') ? {isSubscribed:row.subscribed} : {})},
+      });
+    }
+    const snapshot = {version:1, complete:true, total:items.length, items};
+    let bytes = 0;
+    for (const character of JSON.stringify({...reply, rankingSnapshot:snapshot})) {
+      const n = character.codePointAt(0);
+      bytes += n < 0x80 ? 1 : n < 0x800 ? 2 : n < 0x10000 ? 3 : 4;
+      if (bytes > 128 * 1024) return null;
+    }
+    return snapshot;
+  }
+
   globalThis.meloxPlugin = {
     async recognitionOrder(rows) {
       if(!Array.isArray(rows)||!rows.length||rows.length>32) fail('INVALID_ARGUMENT');
@@ -751,8 +817,10 @@
         return [{ id, title, ...(artworkUrl ? { artworkUrl } : {}), ...(subtitle ? { subtitle } : {}) }];
       });
       const offset = (page - 1) * pageSize;
-      return { items: charts.slice(offset, offset + pageSize), page, pageSize, total: charts.length,
+      const ordinary = { items: charts.slice(offset, offset + pageSize), page, pageSize, total: charts.length,
         hasMore: offset + pageSize < charts.length };
+      const snapshot = rankingSnapshotV1(data, page, pageSize, ordinary);
+      return snapshot ? { ...ordinary, rankingSnapshot:snapshot } : ordinary;
     },
     async rankingTracks(value, page, pageSize, host) {
       return (await playlistDetail(value, page, pageSize, host)).tracks;
