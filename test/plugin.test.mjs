@@ -186,3 +186,19 @@ test('playlist details preserve account authorization for private playlist reads
   assert.deepEqual(routes, ['/api/v6/playlist/detail', '/api/song/detail']);
   assert.equal(detail.tracks.items[0].id, '123');
 });
+
+test('private library distinguishes a genuine empty page from a business rejection labelled success', async () => {
+  const accountHost = body => ({account:{id:'local'}, http:{ async request({url}) {
+    const path = new URL(url).pathname;
+    if (path === '/api/nuser/account/get') return {status:200,body:JSON.stringify({
+      code:200, account:{id:42}, profile:{userId:42,nickname:'Owner'}
+    })};
+    assert.equal(path,'/api/user/playlist');
+    return {status:200,body:JSON.stringify(body)};
+  }}});
+  const result = await plugin.userPlaylists(1,20,accountHost({code:200,playlist:[],more:false}));
+  assert.equal(result.items.length,0);
+  assert.equal(result.hasMore,false);
+  await assert.rejects(plugin.userPlaylists(1,20,accountHost({code:404,message:'成功',playlist:[],more:false})),
+    {code:'NETWORK_REQUEST_FAILED'});
+});
