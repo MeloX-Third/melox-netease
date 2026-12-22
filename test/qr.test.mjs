@@ -37,7 +37,10 @@ test('verified host SMS entry is a native control, not a JavaScript credential a
   const sms=page.controls.find(control=>control.type==='nativeSignIn');
   assert.equal(sms.value,'neteaseSms');
   assert.equal(s.calls.length,0);
-  await assert.rejects(s.action('phone'));
+  await assert.rejects(s.action('phone'),{code:'INVALID_ARGUMENT'});
+  await assert.rejects(plugin.uiAction({entry,control:'unknown'}, {
+    get auth(){throw new Error('unknown controls must not read session state');}
+  }),{code:'INVALID_ARGUMENT'});
   assert.equal(s.calls.length,0);
   assert.equal(s.commits.length,0);
 });

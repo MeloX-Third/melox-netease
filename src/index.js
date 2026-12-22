@@ -462,6 +462,8 @@
     return page;
   }
   async function qrAction(control,host) {
+    // Native sign-in and unknown controls do not belong to the plugin QR session.
+    if (!['begin','poll','confirm','cancel'].includes(control)) fail('INVALID_ARGUMENT');
     const auth=host.auth;
     if(!auth?.pendingLogin || !auth.loginReady) fail('UNSUPPORTED_OPERATION');
     if(control==='cancel') {await auth.clearJar();return {refresh:true};}
