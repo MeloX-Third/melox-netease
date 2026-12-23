@@ -14,6 +14,7 @@ const host = handler => ({ http: { async request({ url }) {
 
 test('search applies the capped page size consistently', async () => {
   const result = await plugin.search('音乐 & 测试', 2, 25, host(url => {
+    assert.equal(url.pathname, '/api/cloudsearch/pc');
     assert.equal(url.searchParams.get('s'), '音乐 & 测试');
     assert.equal(url.searchParams.get('offset'), '20');
     assert.equal(url.searchParams.get('limit'), '20');
@@ -201,4 +202,13 @@ test('private library distinguishes a genuine empty page from a business rejecti
   assert.equal(result.hasMore,false);
   await assert.rejects(plugin.userPlaylists(1,20,accountHost({code:404,message:'成功',playlist:[],more:false})),
     {code:'NETWORK_REQUEST_FAILED'});
+});
+
+test('guest search distinguishes a changed response from zero matches', async () => {
+  for (const result of ['opaque', null, { songCount: 5 }]) {
+    await assert.rejects(plugin.search('test', 1, 5, host(() => ({ code: 200, result }))), { code: 'NETWORK_REQUEST_FAILED' });
+  }
+  const page = await plugin.search('test', 1, 5, host(() => ({ code: 200, result: { songCount: 0 } })));
+  assert.equal(page.items.length, 0);
+  assert.equal(page.hasMore, false);
 });

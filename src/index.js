@@ -790,9 +790,11 @@
       if (!query.trim()) return { items: [], page, pageSize, total: 0, hasMore: false };
       const limit = Math.min(pageSize, 20);
       const offset = (page - 1) * limit;
-      const data = await request(host, '/api/search/get/web', { s: query.trim(), type: 1, limit, offset });
+      const data = await request(host, '/api/cloudsearch/pc', { s: query.trim(), type: 1, limit, offset });
       if (data?.code !== 200) fail('NETWORK_REQUEST_FAILED');
-      const rows = Array.isArray(data.result?.songs) ? data.result.songs.slice(0, limit) : [];
+      const songs = data.result?.songs;
+      if (!Array.isArray(songs) && !(songs == null && data.result?.songCount === 0)) fail('NETWORK_REQUEST_FAILED');
+      const rows = (songs ?? []).slice(0, limit);
       const total = data.result?.songCount;
       const totalKnown = Number.isSafeInteger(total) && total >= 0;
       return { items: rows.map(track).filter(Boolean), page, pageSize,
